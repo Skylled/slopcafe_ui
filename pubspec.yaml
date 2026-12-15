@@ -90,6 +90,12 @@ dev_dependencies:
   # package. See that file for information about deactivating specific lint
   # rules and activating additional ones.
   flutter_lints: ^6.0.0
+
+  # A fake WebView platform for the scripted-document tests (QL-871 UI-1):
+  # they assert which bytes reach `loadHtmlString`, and in what order relative
+  # to turning JavaScript off, which only a platform fake can observe. Already
+  # in the tree transitively through webview_flutter.
+  webview_flutter_platform_interface: ^2.15.1
   flutter_launcher_icons: ^0.14.4
 
   # Pure-Dart image manipulation, used only by tool/gen_adaptive_foreground.dart

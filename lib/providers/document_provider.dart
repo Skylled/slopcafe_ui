@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../api/api.dart';
 import '../core/api_client.dart';
 import '../core/document_cache.dart';
+import '../core/publication.dart';
 
 class DocumentsListState {
   final List<DocumentListing> documents;
@@ -547,11 +548,17 @@ class DocumentsListNotifier extends Notifier<DocumentsListState> {
   /// `current_ver` (and each row's `isCurrent` / `isPublished`) is the canonical
   /// answer to "what is live, and what is being served" at the instant of the
   /// call, so callers should re-fetch rather than hold on to it.
-  Future<ListVersionsResponse> fetchVersions(String publicId) async {
+  ///
+  /// The scripted set rides beside the typed response rather than inside it:
+  /// the 3.0.0 `VersionListing` cannot carry `script_profile`, so it is read
+  /// from the same body by [scriptedVersionNumbers] until the UI-2 re-pin.
+  Future<VersionHistory> fetchVersions(String publicId) async {
     final dio = ref.read(dioProvider);
     final response = await dio.get('/admin/documents/$publicId/versions');
-    return ListVersionsResponse.fromJson(
-      response.data as Map<String, dynamic>,
+    final body = response.data as Map<String, dynamic>;
+    return VersionHistory(
+      ListVersionsResponse.fromJson(body),
+      scripted: scriptedVersionNumbers(body),
     );
   }
 

@@ -98,6 +98,29 @@ import 'document_renderer_io.dart'
 /// must decide about. The renderer takes no position on what that decision is.
 typedef DocumentLinkTap = void Function(String absoluteUrl);
 
+/// The schemes a refused link is allowed to be reported as, on every platform.
+///
+/// The surface cannot navigate anywhere regardless — but [DocumentLinkTap] is
+/// not a dead end: the Reader hands an external URL to `url_launcher`, or on
+/// macOS to `open`. So the filter sits on our side of the callback, and it is
+/// an allowlist. The backend sanitizer already strips scriptable schemes at
+/// write time; this is the second wall, applied to bytes that may have come
+/// from a cache written by an older sanitizer. It lived only in the web
+/// implementation until QL-871 U6 moved it here so the io side applies it too.
+const Set<String> kReportableLinkSchemes = <String>{
+  'http',
+  'https',
+  'mailto',
+  'tel',
+};
+
+/// Whether [url] parses and its scheme is in [kReportableLinkSchemes].
+bool isReportableLink(String url) {
+  final uri = Uri.tryParse(url);
+  return uri != null &&
+      kReportableLinkSchemes.contains(uri.scheme.toLowerCase());
+}
+
 /// A live document surface: one platform view, owned by whoever constructed it.
 ///
 /// Create one per pane, load into it, dispose it when the screen goes away.
@@ -163,18 +186,47 @@ const String kDocumentCspMeta =
     'img-src data:; style-src \'unsafe-inline\' data:; font-src data:; '
     'base-uri \'none\'; form-action \'none\'">';
 
-/// Splices [kDocumentCspMeta] into a document body.
+/// Puts [kDocumentCspMeta] at the very top of a document body.
 ///
-/// Prefers the first `<head>` so the policy is in force before anything in the
-/// document is parsed; a fragment with no head gets the meta prepended, which
-/// the HTML parser hoists into the head it synthesises. Shared by every
-/// platform implementation on purpose — see the library doc.
+/// The policy goes **first**, ahead of every byte the document supplied, and
+/// the document's own text is never searched for a place to put it. The HTML
+/// parser hoists a leading `<meta>` into the head it synthesises, so a policy
+/// at offset 0 is in force before anything in the document is parsed.
+///
+/// The one exception is a leading doctype, which the meta follows instead of
+/// preceding: anything before `<!doctype html>` drops the document into quirks
+/// mode. Only a doctype at the very start counts (after an optional BOM and
+/// whitespace), and it is matched by the tight [_leadingDoctype] pattern, so
+/// document content can never choose where the policy lands.
+///
+/// **Why not "after the first `<head>`"** (what this used to do, QL-871 U1):
+/// stored document bytes have no `<head>` of their own (the backend sanitizer
+/// unwraps `<html>`/`<head>`/`<body>`), so the first literal `<head>` was
+/// always one the *author* wrote, inside text the parser treats as raw. In
+/// `<style>/* <head> */ …</style>` the policy was spliced into the stylesheet,
+/// where it is inert CSS, and the document rendered with **no policy at all**.
+/// Remote images, `url()` and `@import` then loaded, and an agent learned when
+/// and from where the operator opened its document. A `<script>` with
+/// `"<head>"` in it does the same for scripted documents. The regression tests
+/// in `test/document_renderer_test.dart` pin those exact inputs.
+///
+/// Shared by every platform implementation on purpose — see the library doc.
 String injectDocumentCsp(String html) {
-  if (html.contains('<head>')) {
-    return html.replaceFirst('<head>', '<head>\n$kDocumentCspMeta');
+  final doctype = _leadingDoctype.firstMatch(html);
+  if (doctype != null) {
+    final end = doctype.end;
+    return '${html.substring(0, end)}\n$kDocumentCspMeta${html.substring(end)}';
   }
   return '$kDocumentCspMeta\n$html';
 }
+
+/// A doctype at the very start of a document: optional BOM and whitespace,
+/// then `<!doctype` and anything up to the first `>`, case-insensitive.
+/// Anchored at offset 0 so it can never match inside the document.
+final RegExp _leadingDoctype = RegExp(
+  r'^﻿?\s*<!doctype[^>]*>',
+  caseSensitive: false,
+);
 
 /// Paints a [DocumentRenderer]'s surface.
 ///

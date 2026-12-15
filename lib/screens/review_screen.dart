@@ -1,5 +1,8 @@
+import 'dart:convert' show HtmlEscape;
+
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../api/api.dart';
@@ -7,6 +10,7 @@ import '../core/api_client.dart';
 import '../core/design/layout.dart';
 import '../core/design/tokens.dart';
 import '../core/design/typography.dart';
+import '../core/external_browser.dart';
 import '../core/document_view/document_renderer.dart';
 import '../core/publication.dart';
 import '../core/review.dart';
@@ -17,6 +21,7 @@ import '../providers/document_provider.dart';
 import '../providers/review_provider.dart';
 import '../widgets/app_button.dart';
 import '../widgets/press_card.dart';
+import '../widgets/scripted_notice.dart';
 import '../widgets/sheets.dart';
 import '../widgets/toast.dart';
 import 'reader_screen.dart';
@@ -91,6 +96,11 @@ class _Pane {
 
   DocumentRenderer? renderer;
   _PaneStatus status = _PaneStatus.loading;
+
+  /// The server served this version as SCRIPTED (`X-Script-Profile`), so its
+  /// bytes were withheld from the renderer and the pane shows the hand-off
+  /// card instead (QL-871 U2).
+  bool scripted = false;
 }
 
 class _ReviewScreenState extends ConsumerState<ReviewScreen> {
@@ -193,6 +203,20 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
 
       _noteHeadMoved(response.headers);
 
+      // A scripted version is never handed to the renderer: see
+      // `isScriptedServed`. The pane counts as ready — what there is to show of
+      // it here, the card and the way to the viewer, has loaded — so approving
+      // stays possible, but the approve bar and its confirmation both say the
+      // operator has not seen this version run.
+      if (isScriptedServed(response.headers)) {
+        if (!mounted) return;
+        setState(() {
+          pane.scripted = true;
+          pane.status = _PaneStatus.ready;
+        });
+        return;
+      }
+
       await renderer.loadHtml(response.data as String);
       if (!mounted) return;
       setState(() => pane.status = _PaneStatus.ready);
@@ -262,7 +286,7 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
           p { font-size: 14px; line-height: 1.5; margin: 0; }
         </style>
       </head>
-      <body><div class="container"><h1>$title</h1><p>$message</p></div></body>
+      <body><div class="container"><h1>${_esc.convert(title)}</h1><p>${_esc.convert(message)}</p></div></body>
       </html>
     ''';
   }
@@ -289,7 +313,7 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
       title: l10n.publishVersionTitle(version),
       cta: l10n.publishAction,
       danger: false,
-      body: Text(l10n.publishVersionBody(version)),
+      body: PublishConfirmBody(version: version, scripted: _latest.scripted),
     );
     if (!confirmed || !mounted) return;
 
@@ -315,6 +339,32 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
           ? l10n.versionNotFoundToast
           : l10n.publishFailedToast;
       showToast(context, failed, danger: true);
+    }
+  }
+
+  /// Hand a scripted version off to the backend's framed version viewer, where
+  /// its scripts run on their own origin. Pinned to the pane's version so the
+  /// operator reads the bytes they would be approving.
+  Future<void> _openInViewer(int version) async {
+    final base = _baseUrl;
+    if (base == null) return;
+    final l10n = context.l10n;
+    final url = scriptedViewerUrl(base, _currentDoc.publicId, version: version);
+    final outcome = await openInExternalBrowser(url);
+    if (!mounted) return;
+    if (outcome == ExternalBrowserOutcome.opened) {
+      showToast(context, l10n.openingInBrowser);
+      return;
+    }
+    // No browser to hand to: put the URL where the operator can use it, as the
+    // Reader does.
+    try {
+      await Clipboard.setData(ClipboardData(text: url));
+      if (mounted) showToast(context, l10n.urlCopiedPaste);
+    } catch (_) {
+      if (mounted) {
+        showToast(context, l10n.clipboardUnavailable, danger: true);
+      }
     }
   }
 
@@ -452,6 +502,8 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
           value: _side,
           live: _live.version,
           latest: _latest.version,
+          liveScripted: _live.scripted,
+          latestScripted: _latest.scripted,
           onChanged: (side) {
             if (side == _side) return;
             // The whole flip: repaint a different child of the IndexedStack.
@@ -508,6 +560,13 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
         Positioned.fill(child: DocumentSurface(renderer: renderer)),
         // Painted over the surface rather than replacing it, so the platform
         // view is never torn down and rebuilt between loading and ready.
+        if (pane.scripted)
+          Positioned.fill(
+            child: ScriptedDocumentNotice(
+              version: pane.version,
+              onOpenInViewer: () => _openInViewer(pane.version),
+            ),
+          ),
         if (pane.status == _PaneStatus.loading)
           Positioned.fill(
             child: ColoredBox(
@@ -536,6 +595,24 @@ class _ReviewScreenState extends ConsumerState<ReviewScreen> {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
+          if (_latest.scripted) ...[
+            Row(
+              children: [
+                const ScriptedBadge(),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    l10n.reviewApproveScriptedHint(_latest.version),
+                    style: AppText.small.copyWith(
+                      color: c.honeyD,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+          ],
           Row(
             children: [
               Icon(Icons.public, size: 15, color: c.textFaint),
@@ -572,11 +649,18 @@ class _SideSwitcher extends StatelessWidget {
     required this.live,
     required this.latest,
     required this.onChanged,
+    this.liveScripted = false,
+    this.latestScripted = false,
   });
 
   final ReviewSide value;
   final int live;
   final int latest;
+
+  /// Whether each side's version was served as scripted. Labels the tab so the
+  /// operator knows which side is a hand-off card before flipping to it.
+  final bool liveScripted;
+  final bool latestScripted;
   final ValueChanged<ReviewSide> onChanged;
 
   @override
@@ -622,6 +706,12 @@ class _SideSwitcher extends StatelessWidget {
                     ),
                   ),
                 ),
+                if (side == ReviewSide.live
+                    ? liveScripted
+                    : latestScripted) ...[
+                  const SizedBox(width: 6),
+                  const ScriptedBadge(),
+                ],
               ],
             ),
           ),
@@ -722,3 +812,9 @@ class _CircleAction extends StatelessWidget {
     return tooltip == null ? button : Tooltip(message: tooltip!, child: button);
   }
 }
+
+/// Escapes the text spliced into the app's error card (QL-871 U8). The message
+/// can carry server-supplied text (`ApiError.describe`), and the card loads
+/// with no CSP; the surface runs no script either way, but text belongs in the
+/// card as text, not markup.
+const HtmlEscape _esc = HtmlEscape();

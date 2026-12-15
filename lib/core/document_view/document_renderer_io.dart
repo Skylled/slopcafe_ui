@@ -28,15 +28,24 @@ import 'document_renderer.dart';
 /// of these alive and paint one. See the seam's library doc.
 class DocumentRendererImpl implements DocumentRenderer {
   DocumentRendererImpl({required this.baseUrl, required this.onLinkTap}) {
-    _controller = WebViewController()
-      // Document HTML is untrusted content authored by agents. No JavaScript,
-      // plus the injected CSP on every body — the same posture the backend
-      // serves its own `/d/:id/raw` bytes under, applied a second time on this
-      // side rather than trusting the first.
-      ..setJavaScriptMode(JavaScriptMode.disabled)
-      ..setNavigationDelegate(
+    _controller = WebViewController();
+    // Document HTML is untrusted content authored by agents. No JavaScript,
+    // plus the injected CSP on every body — the same posture the backend
+    // serves its own `/d/:id/raw` bytes under, applied a second time on this
+    // side rather than trusting the first.
+    //
+    // Both are KEPT as a future and awaited by every load (QL-871 U3). They
+    // used to be fire-and-forget cascades, and on WebKit turning script off is
+    // two platform round trips (`getDefaultWebpagePreferences()`, then
+    // `setAllowsContentJavaScript(false)`), so a load issued in between went
+    // out first. The screens' own awaits made that ordering likely, not
+    // certain; this makes it certain.
+    _posture = Future.wait<void>([
+      _controller.setJavaScriptMode(JavaScriptMode.disabled),
+      _controller.setNavigationDelegate(
         NavigationDelegate(onNavigationRequest: _decideNavigation),
-      );
+      ),
+    ]);
   }
 
   /// The configured deployment's origin. Document bodies load against it, and
@@ -48,6 +57,13 @@ class DocumentRendererImpl implements DocumentRenderer {
   final DocumentLinkTap onLinkTap;
 
   late final WebViewController _controller;
+
+  /// Completes once JavaScript is off and the navigation delegate is in place.
+  /// [loadHtml] awaits it and lets a failure propagate (fail closed: an
+  /// untrusted body is never loaded into a surface whose posture did not
+  /// apply). [loadNotice] awaits it too, for ordering, but ignores a failure:
+  /// its HTML is the app's own.
+  late final Future<void> _posture;
 
   /// Armed around each programmatic `loadHtmlString(..., baseUrl: baseUrl)`.
   ///
@@ -73,13 +89,22 @@ class DocumentRendererImpl implements DocumentRenderer {
   bool _expectSyntheticBaseLoad = false;
 
   @override
-  Future<void> loadHtml(String html) {
+  Future<void> loadHtml(String html) async {
+    await _posture;
     _expectSyntheticBaseLoad = true;
-    return _controller.loadHtmlString(injectDocumentCsp(html), baseUrl: baseUrl);
+    return _controller.loadHtmlString(
+      injectDocumentCsp(html),
+      baseUrl: baseUrl,
+    );
   }
 
   @override
-  Future<void> loadNotice(String html) {
+  Future<void> loadNotice(String html) async {
+    try {
+      await _posture;
+    } catch (_) {
+      // The notice is app-authored; see [_posture].
+    }
     // No CSP and no base URL — see [DocumentRenderer.loadNotice]. With no base
     // URL WKWebView reports the load as `about:blank`, which the delegate
     // allows outright, so the synthetic-base-load flag is deliberately left
@@ -111,9 +136,17 @@ class DocumentRendererImpl implements DocumentRenderer {
   NavigationDecision _decideNavigation(NavigationRequest request) {
     final url = request.url;
 
-    // Our own bodyless loads (the error card) and any inlined asset.
-    if (url == 'about:blank' || url.startsWith('data:')) {
-      return NavigationDecision.navigate;
+    // Our own bodyless load (the error card).
+    if (url == 'about:blank') return NavigationDecision.navigate;
+
+    // An inlined `data:` asset, which only ever arrives here as a SUBFRAME
+    // request. A main-frame `data:` navigation is a document trying to replace
+    // itself with bytes that would render outside the injected CSP, so it is
+    // refused outright rather than offered to the screen (QL-871 U7).
+    if (url.startsWith('data:')) {
+      return request.isMainFrame
+          ? NavigationDecision.prevent
+          : NavigationDecision.navigate;
     }
 
     // The synthetic base-URL navigation of our own loadHtmlString on macOS
@@ -129,8 +162,12 @@ class DocumentRendererImpl implements DocumentRenderer {
       return NavigationDecision.navigate;
     }
 
-    // Everything else is the screen's decision, not ours.
-    onLinkTap(url);
+    // Everything else is the screen's decision, not ours, provided it is a
+    // scheme the screen may hand to a browser. The same allowlist the web
+    // renderer applies (QL-871 U6): on macOS the screen's hand-off is
+    // `open <url>`, which would cheerfully mount `smb:` shares or run `file:`
+    // paths. Anything else is refused silently, exactly as on the web.
+    if (isReportableLink(url)) onLinkTap(url);
     return NavigationDecision.prevent;
   }
 

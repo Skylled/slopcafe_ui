@@ -170,21 +170,6 @@ web.HTMLDivElement _inertPlaceholder() => web.HTMLDivElement()
 
 int _nextViewKey = 0;
 
-/// The schemes a refused link is allowed to be reported as.
-///
-/// The frame cannot navigate anywhere regardless — but [DocumentLinkTap] is
-/// not a dead end: the Reader hands an external URL to `url_launcher`. So the
-/// filter is here, on our side of the callback, and it is an allowlist. The
-/// backend sanitizer already strips scriptable schemes at write time; this is
-/// the second wall, applied to bytes that may have come from a cache written
-/// by an older sanitizer.
-const Set<String> _kReportableSchemes = <String>{
-  'http',
-  'https',
-  'mailto',
-  'tel',
-};
-
 /// A document surface backed by a sandboxed `srcdoc` iframe.
 ///
 /// The iframe is created in the **constructor**, before any widget exists, and
@@ -429,7 +414,7 @@ class DocumentRendererImpl implements DocumentRenderer {
     } on ArgumentError {
       return null;
     }
-    if (!_kReportableSchemes.contains(absolute.scheme)) return null;
+    if (!kReportableLinkSchemes.contains(absolute.scheme)) return null;
     return absolute.toString();
   }
 }

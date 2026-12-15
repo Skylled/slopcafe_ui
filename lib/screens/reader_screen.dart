@@ -1,3 +1,5 @@
+import 'dart:convert' show HtmlEscape;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -21,6 +23,7 @@ import '../providers/links_provider.dart';
 import '../widgets/app_button.dart';
 import '../widgets/pill.dart';
 import '../widgets/press_card.dart';
+import '../widgets/scripted_notice.dart';
 import '../widgets/section_header.dart';
 import '../widgets/sheets.dart';
 import '../widgets/slug_repair_sheet.dart';
@@ -60,6 +63,14 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen> {
 
   /// 0 == latest; any other value is a pinned historical version.
   int _selectedVersion = 0;
+
+  /// The version on screen when the server served it as SCRIPTED, else null.
+  ///
+  /// Non-null means the body was withheld from the renderer and the cache, and
+  /// the [ScriptedDocumentNotice] is painted over the surface instead (QL-871
+  /// U2). Set and cleared only from a byte-path response, which is the one
+  /// place the profile is stated (`X-Script-Profile`).
+  int? _scriptedVersion;
 
   late DocumentListing _currentDoc;
 
@@ -320,9 +331,19 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen> {
       cachedVersion = _selectedVersion;
     }
 
-    final cachedHtml = cachedVersion != null
+    String? cachedHtml = cachedVersion != null
         ? await DocumentCacheManager.getCachedHtml(publicId, cachedVersion)
         : null;
+
+    // A scripted body is never written to the cache from this build on, but one
+    // written by an older build must not be painted either — the instant paint
+    // below runs before the network can say what profile it is. Drop it, and
+    // its validator with it, so the fetch below asks for a fresh 200.
+    if (cachedHtml != null && cachedBodyMayBeScripted(cachedHtml)) {
+      await DocumentCacheManager.deleteCachedDoc(publicId);
+      cachedHtml = null;
+      cachedVersion = null;
+    }
 
     // On a forced refresh the current document is already on screen, so skip
     // the instant cached re-render — it would only flicker and reset the scroll
@@ -358,6 +379,23 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen> {
       // a gated document (the published bytes it serves rarely change), and it
       // is precisely then that the head has moved on without us.
       _adoptCurrentVersion(response.headers);
+
+      // A scripted version never reaches the renderer or the cache: the app
+      // renders from a string, which the backend's isolation cannot follow,
+      // and the contract forbids injecting those bytes into our own DOM. Paint
+      // the hand-off card instead. Checked on the 304 too (the header rides
+      // both) so a body cached before this build is evicted, not trusted.
+      if (isScriptedServed(response.headers)) {
+        final scriptedVer = _selectedVersion == 0
+            ? (resolveServedVersion(response.headers) ?? versionToLoad)
+            : versionToLoad;
+        await DocumentCacheManager.deleteCachedDoc(publicId);
+        if (mounted) setState(() => _scriptedVersion = scriptedVer);
+        return;
+      }
+      if (_scriptedVersion != null && mounted) {
+        setState(() => _scriptedVersion = null);
+      }
 
       if (response.statusCode == 304) {
         // Cache is valid and matches the server version!
@@ -406,6 +444,11 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen> {
       if (statusCode == 404 || statusCode == 410) {
         // Document has been revoked or deleted. Clean up cache!
         await DocumentCacheManager.deleteCachedDoc(publicId);
+        // The error card below must not sit hidden under a scripted card left
+        // over from an earlier load.
+        if (_scriptedVersion != null && mounted) {
+          setState(() => _scriptedVersion = null);
+        }
 
         final errorTitle = statusCode == 410
             ? l10n.documentRevokedTitle
@@ -480,8 +523,8 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen> {
       </head>
       <body>
         <div class="container">
-          <h1>$title</h1>
-          <p>$message</p>
+          <h1>${_esc.convert(title)}</h1>
+          <p>${_esc.convert(message)}</p>
         </div>
       </body>
       </html>
@@ -994,14 +1037,17 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen> {
     }
   }
 
-  Future<void> _confirmPublish(int version) async {
+  /// [scripted] labels the confirmation when the version being published is a
+  /// scripted one: publishing is how a scripted version reaches readers, and
+  /// the operator cannot see it run in this app (QL-871 U2).
+  Future<void> _confirmPublish(int version, {bool scripted = false}) async {
     final l10n = context.l10n;
     final confirmed = await showConfirmSheet(
       context,
       title: l10n.publishVersionTitle(version),
       cta: l10n.publishAction,
       danger: false,
-      body: Text(l10n.publishVersionBody(version)),
+      body: PublishConfirmBody(version: version, scripted: scripted),
     );
     if (confirmed) {
       await _publishVersion(version);
@@ -1034,7 +1080,7 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen> {
           title: l10n.versionHistory,
           subtitle: l10n.onTheMenu,
           icon: Icons.layers_outlined,
-          child: FutureBuilder<ListVersionsResponse>(
+          child: FutureBuilder<VersionHistory>(
             future: history,
             builder: (context, snapshot) {
               if (snapshot.connectionState != ConnectionState.done) {
@@ -1080,9 +1126,10 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen> {
   /// a public document — so that still comes from the listing.
   Widget _buildVersionList(
     BuildContext sheetContext,
-    ListVersionsResponse history,
+    VersionHistory versionHistory,
   ) {
     final l10n = sheetContext.l10n;
+    final history = versionHistory.response;
 
     int? publishedNo;
     for (final entry in history.versions) {
@@ -1108,6 +1155,7 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen> {
         for (final entry in history.versions)
           _VersionRow(
             entry: entry,
+            scripted: versionHistory.isScripted(entry.versionNo),
             // A row is "selected" when the reader is showing its bytes: the
             // latest view is showing whichever version the byte path serves,
             // which on a gated document is not the head.
@@ -1131,7 +1179,10 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen> {
                 ? null
                 : () {
                     Navigator.of(sheetContext).pop();
-                    _confirmPublish(entry.versionNo);
+                    _confirmPublish(
+                      entry.versionNo,
+                      scripted: versionHistory.isScripted(entry.versionNo),
+                    );
                   },
             // Restore rewrites a version's retained source as a new head, so it
             // is meaningless on the head itself and impossible without that
@@ -1647,7 +1698,32 @@ class _ReaderScreenState extends ConsumerState<ReaderScreen> {
         borderRadius: BorderRadius.circular(AppRadii.xl),
         boxShadow: c.shadow,
       ),
-      child: DocumentSurface(renderer: _renderer),
+      // The scripted card is painted OVER the surface rather than in place of
+      // it, so the platform view is never torn down and rebuilt when the
+      // operator moves between a scripted version and a static one (the same
+      // reason the Review panes overlay their loading state).
+      child: Stack(
+        children: [
+          Positioned.fill(child: DocumentSurface(renderer: _renderer)),
+          if (_scriptedVersion != null)
+            Positioned.fill(
+              child: ScriptedDocumentNotice(
+                version: _scriptedVersion!,
+                onOpenInViewer: _baseUrl == null
+                    ? null
+                    : () => _openExternalBrowser(
+                        scriptedViewerUrl(
+                          _baseUrl!,
+                          _currentDoc.publicId,
+                          version: _selectedVersion == 0
+                              ? null
+                              : _selectedVersion,
+                        ),
+                      ),
+              ),
+            ),
+        ],
+      ),
     );
   }
 
@@ -2025,6 +2101,7 @@ class _SheetNote extends StatelessWidget {
 class _VersionRow extends StatelessWidget {
   const _VersionRow({
     required this.entry,
+    this.scripted = false,
     required this.isSelected,
     required this.onTap,
     required this.onPublish,
@@ -2035,6 +2112,10 @@ class _VersionRow extends StatelessWidget {
   final VersionListing entry;
   final bool isSelected;
   final VoidCallback onTap;
+
+  /// Whether this version's bytes are scripted (from the history body's
+  /// `script_profile`; see `scriptedVersionNumbers`).
+  final bool scripted;
 
   /// Null when this version is already the published one, or a publish is
   /// already in flight.
@@ -2103,6 +2184,10 @@ class _VersionRow extends StatelessWidget {
                     icon: Icons.public,
                     small: true,
                   ),
+                ],
+                if (scripted) ...[
+                  const SizedBox(width: 6),
+                  const ScriptedBadge(),
                 ],
                 const Spacer(),
                 Text(
@@ -2374,3 +2459,9 @@ class _OutboundLinkRow extends StatelessWidget {
     );
   }
 }
+
+/// Escapes the text spliced into the app's error card (QL-871 U8). The message
+/// can carry server-supplied text (`ApiError.describe`), and the card loads
+/// with no CSP; the surface runs no script either way, but text belongs in the
+/// card as text, not markup.
+const HtmlEscape _esc = HtmlEscape();
