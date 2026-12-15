@@ -85,27 +85,74 @@ void main() {
   });
 
   group('injectDocumentCsp', () {
-    test('splices into the first head so the policy precedes the document', () {
-      const html = '<html><head><title>t</title></head><body>b</body></html>';
-      expect(
-        injectDocumentCsp(html),
-        '<html><head>\n$kDocumentCspMeta<title>t</title></head><body>b</body></html>',
-      );
-    });
-
-    test('prepends when the fragment has no head', () {
+    test('prepends to a fragment, ahead of every document byte', () {
       const html = '<p>a fragment</p>';
       expect(injectDocumentCsp(html), '$kDocumentCspMeta\n$html');
     });
 
-    test('touches only the first head', () {
-      // A document body that mentions `<head>` again — in escaped prose, say —
-      // must not collect a second policy.
-      const html = '<head>a</head><body>&lt;head&gt; and <head>b</head></body>';
+    test('prepends to a full document instead of searching for its head', () {
+      const html = '<html><head><title>t</title></head><body>b</body></html>';
+      expect(injectDocumentCsp(html), '$kDocumentCspMeta\n$html');
+    });
+
+    test('follows a leading doctype so the document keeps standards mode', () {
+      const html = '<!DOCTYPE html>\n<html><body>b</body></html>';
       expect(
-        kDocumentCspMeta.allMatches(injectDocumentCsp(html)).length,
-        1,
+        injectDocumentCsp(html),
+        '<!DOCTYPE html>\n$kDocumentCspMeta\n<html><body>b</body></html>',
       );
+    });
+
+    test('a doctype after a BOM and whitespace still counts as leading', () {
+      const html = '﻿  <!doctype html><p>x</p>';
+      expect(
+        injectDocumentCsp(html),
+        '﻿  <!doctype html>\n$kDocumentCspMeta<p>x</p>',
+      );
+    });
+
+    test('a doctype that is not at the start is just document text', () {
+      const html = '<p>x</p><!doctype html>';
+      expect(injectDocumentCsp(html), '$kDocumentCspMeta\n$html');
+    });
+
+    test('adds exactly one policy whatever the document mentions', () {
+      const html = '<head>a</head><body>&lt;head&gt; and <head>b</head></body>';
+      expect(kDocumentCspMeta.allMatches(injectDocumentCsp(html)).length, 1);
+    });
+
+    // QL-871 U1 regressions. These are byte for byte what the backend
+    // sanitizer (ammonia-v1.8 and ammonia-scripted-v1.0, checked against the
+    // 4a wasm build) STORES for these inputs: it keeps `<style>` and scripted
+    // `<script>` content verbatim as raw text, `<head>` and all. The old
+    // splice-after-first-`<head>` put the policy inside that raw text, where
+    // it is inert, and the document rendered under no CSP at all.
+    group('a <head> hidden in raw text cannot move the policy', () {
+      const styleBypass =
+          '<style>/* <head> */ p{background:url(https://evil.example/px)}'
+          '</style><p>hi</p><img src="https://evil.example/i.png">';
+      const scriptBypass =
+          '<script>var s="<head>"; document.title="ran"</script><p>x</p>';
+
+      for (final (name, html) in const [
+        ('inside <style> (static and scripted profiles)', styleBypass),
+        ('inside <script> (scripted profile)', scriptBypass),
+      ]) {
+        test(name, () {
+          final out = injectDocumentCsp(html);
+          expect(
+            out.startsWith(kDocumentCspMeta),
+            isTrue,
+            reason:
+                'The policy must precede every byte of the document. If it '
+                'lands inside <style> or <script> it is raw text, not a '
+                'policy, and remote loads go out unchecked.',
+          );
+          expect(kDocumentCspMeta.allMatches(out).length, 1);
+          // And the document itself is untouched behind it.
+          expect(out, '$kDocumentCspMeta\n$html');
+        });
+      }
     });
   });
 

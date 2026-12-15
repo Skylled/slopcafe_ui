@@ -1657,4 +1657,28 @@ class AppLocalizationsEn extends AppLocalizations {
   String relativeYearsAgo(int years) {
     return '${years}y ago';
   }
+
+  @override
+  String get scriptedBadge => 'SCRIPTED';
+
+  @override
+  String get scriptedNoticeTitle => 'Scripted document';
+
+  @override
+  String scriptedNoticeBody(int version) {
+    return 'v$version runs JavaScript, so this app doesn\'t show it. Open it in the viewer, where its scripts run isolated on their own origin.';
+  }
+
+  @override
+  String get scriptedNoticeOpen => 'Open in viewer';
+
+  @override
+  String scriptedPublishWarning(int version) {
+    return 'v$version is a scripted document. Its JavaScript will run for every reader. This app can\'t show it running, so check it in the viewer first.';
+  }
+
+  @override
+  String reviewApproveScriptedHint(int latest) {
+    return 'v$latest is scripted. You haven\'t seen it run here; open it in the viewer before approving.';
+  }
 }

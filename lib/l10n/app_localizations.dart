@@ -2775,6 +2775,42 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'{years}y ago'**
   String relativeYearsAgo(int years);
+
+  /// Badge on a version (version history, review tabs) whose stored bytes are a scripted document: it carries JavaScript that runs only in the Slopcafe web viewer, never inside this app. Uppercase to match the other version badges.
+  ///
+  /// In en, this message translates to:
+  /// **'SCRIPTED'**
+  String get scriptedBadge;
+
+  /// Title of the card shown instead of a scripted document's body. The app deliberately does not render scripted documents itself.
+  ///
+  /// In en, this message translates to:
+  /// **'Scripted document'**
+  String get scriptedNoticeTitle;
+
+  /// Body of the scripted-document card. Explains why the body is not shown and where to read it instead. 'The viewer' is the Slopcafe web viewer at /d/:id, opened in the browser.
+  ///
+  /// In en, this message translates to:
+  /// **'v{version} runs JavaScript, so this app doesn\'t show it. Open it in the viewer, where its scripts run isolated on their own origin.'**
+  String scriptedNoticeBody(int version);
+
+  /// Button on the scripted-document card that opens the document's web viewer page in the browser.
+  ///
+  /// In en, this message translates to:
+  /// **'Open in viewer'**
+  String get scriptedNoticeOpen;
+
+  /// Extra line on the publish confirmation (Reader version history and the Review screen's approve) when the version being published is scripted. Publishing is how a scripted version reaches readers, so the operator must know they are approving script they cannot see run here.
+  ///
+  /// In en, this message translates to:
+  /// **'v{version} is a scripted document. Its JavaScript will run for every reader. This app can\'t show it running, so check it in the viewer first.'**
+  String scriptedPublishWarning(int version);
+
+  /// Line above the review screen's approve button when the version under review is scripted, replacing the usual consequence line's place as the first thing the operator reads.
+  ///
+  /// In en, this message translates to:
+  /// **'v{latest} is scripted. You haven\'t seen it run here; open it in the viewer before approving.'**
+  String reviewApproveScriptedHint(int latest);
 }
 
 class _AppLocalizationsDelegate

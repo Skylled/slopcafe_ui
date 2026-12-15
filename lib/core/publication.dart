@@ -133,6 +133,86 @@ int? resolveServedVersion(Headers headers) {
   return parseVersionTag(_header(headers, 'etag'));
 }
 
+/// Whether the bytes at that URL are a **scripted** version (contract 3.2.0+).
+///
+/// `X-Script-Profile` names the profile of the version actually served, on the
+/// `200` and the `304` alike. It is the one signal the backend gives a client
+/// that renders `/raw` bytes itself, and the contract is blunt about what it
+/// demands: such a client "must never inject a `scripted` version's bytes into
+/// its own DOM" (`docs/http-api.md`, *Script profiles*). This app renders every
+/// document from a string, so the Reader and the Review panes branch on this
+/// before a scripted body can reach the renderer or the cache (QL-871 U2).
+///
+/// Only the exact value `scripted` (case- and whitespace-insensitive) counts.
+/// An absent header is a pre-3.2.0 server, which has no scripted versions; an
+/// unknown value is a profile this build was not written for. Treating those
+/// as static keeps today's behaviour, and today's behaviour is still the
+/// JavaScript-off renderer, never a live one.
+bool isScriptedServed(Headers headers) =>
+    _header(headers, 'x-script-profile')?.trim().toLowerCase() == 'scripted';
+
+/// Whether a body from the offline cache might be a scripted version, judged
+/// from the bytes alone because the cache stores no headers.
+///
+/// From this build on a scripted body is never written to the cache, but a
+/// build from before QL-871 UI-1 could have written one, and the Reader paints
+/// its cached body *before* the network answers. This closes that gap
+/// conservatively: the static sanitizer drops every `<script>` element, so
+/// static stored bytes never contain one, and any cached body that matches is
+/// treated as scripted, evicted and never painted. A false positive (the text
+/// `<script` inside a static document's `<style>`) costs only the instant
+/// paint; the fresh response still decides what is shown.
+bool cachedBodyMayBeScripted(String html) => _scriptTag.hasMatch(html);
+
+final RegExp _scriptTag = RegExp('<script', caseSensitive: false);
+
+/// The version numbers a `GET /admin/documents/:id/versions` body marks as
+/// scripted, read straight from the JSON.
+///
+/// **A bridge, not a model.** Contract 3.2.0 added `VersionListing.script_profile`,
+/// but this app is still pinned to 3.0.0, whose generated `VersionListing` has
+/// no such field and drops it on decode. The re-pin is blocked on the
+/// generator's `type: [T, "null"]` gap (QL-871 U4 / UI-2). Until it lands, the
+/// version sheet reads the one field it needs from the raw body so it can label
+/// a scripted version before the operator publishes or restores it. When UI-2
+/// re-pins, replace this with `entry.scriptProfile == 'scripted'` and delete it.
+///
+/// Malformed or absent entries are skipped: a version this cannot classify is
+/// shown unlabelled, exactly as every version was before 3.2.0.
+Set<int> scriptedVersionNumbers(Object? versionsBody) {
+  final out = <int>{};
+  if (versionsBody is! Map) return out;
+  final versions = versionsBody['versions'];
+  if (versions is! List) return out;
+  for (final row in versions) {
+    if (row is! Map) continue;
+    final number = row['version_no'];
+    final profile = row['script_profile'];
+    if (number is int &&
+        profile is String &&
+        profile.trim().toLowerCase() == 'scripted') {
+      out.add(number);
+    }
+  }
+  return out;
+}
+
+/// A document's version history plus which of its versions are scripted.
+///
+/// [scripted] exists only because the pinned 3.0.0 [VersionListing] cannot
+/// carry `script_profile` — see [scriptedVersionNumbers]. After the UI-2
+/// re-pin this collapses back into [ListVersionsResponse].
+class VersionHistory {
+  const VersionHistory(this.response, {this.scripted = const <int>{}});
+
+  final ListVersionsResponse response;
+
+  /// Version numbers whose stored bytes are a scripted profile.
+  final Set<int> scripted;
+
+  bool isScripted(int versionNo) => scripted.contains(versionNo);
+}
+
 /// The canonical `If-Match` value for a write against those headers, or null
 /// when no version could be resolved.
 ///
